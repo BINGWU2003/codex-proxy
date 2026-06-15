@@ -1,0 +1,4 @@
+proxy.log
+proxy.err.log
+node_modules/
+npm-debug.log*
