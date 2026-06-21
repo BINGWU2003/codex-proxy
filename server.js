@@ -2,11 +2,122 @@
 
 const http = require("node:http");
 const https = require("node:https");
+const fs = require("node:fs");
+const path = require("node:path");
 const { URL } = require("node:url");
 
-const LISTEN_HOST = process.env.LISTEN_HOST || "127.0.0.1";
-const LISTEN_PORT = Number(process.env.PORT || process.env.LISTEN_PORT || 8787);
-const UPSTREAM = new URL(process.env.UPSTREAM_BASE_URL || "https://sg.duboku.top");
+const ENV_FILE_PATH = path.join(__dirname, ".env");
+
+function getEnvConfigGuide() {
+  return [
+    "Env configuration guide:",
+    `1. Create a .env file in the project root: ${ENV_FILE_PATH}`,
+    "2. Add the required variables:",
+    "",
+    "LISTEN_HOST=127.0.0.1",
+    "LISTEN_PORT=8787",
+    "UPSTREAM_BASE_URL=https://example.com",
+    "",
+    "3. Start the project with: npm start",
+  ].join("\n");
+}
+
+function createEnvConfigError(message) {
+  return new Error(`${message}\n\n${getEnvConfigGuide()}`);
+}
+
+function parseEnvValue(value) {
+  const trimmed = value.trim();
+  const quote = trimmed[0];
+  if ((quote === '"' || quote === "'") && trimmed.endsWith(quote)) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function loadEnvFile(filePath = ENV_FILE_PATH) {
+  if (!fs.existsSync(filePath)) {
+    throw createEnvConfigError(`Missing .env file: ${filePath}`);
+  }
+
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    throw createEnvConfigError(`Could not read .env file: ${error.message}`);
+  }
+
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    const separatorIndex = trimmed.indexOf("=");
+    if (separatorIndex === -1) {
+      continue;
+    }
+
+    const name = trimmed.slice(0, separatorIndex).trim();
+    if (!name || process.env[name] !== undefined) {
+      continue;
+    }
+
+    process.env[name] = parseEnvValue(trimmed.slice(separatorIndex + 1));
+  }
+}
+
+function getRequiredEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw createEnvConfigError(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+function getListenPort() {
+  const value = process.env.PORT || getRequiredEnv("LISTEN_PORT");
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw createEnvConfigError("PORT/LISTEN_PORT must be an integer between 1 and 65535");
+  }
+  return port;
+}
+
+function getUpstreamUrl() {
+  const value = getRequiredEnv("UPSTREAM_BASE_URL");
+  try {
+    return new URL(value);
+  } catch (error) {
+    throw createEnvConfigError(`UPSTREAM_BASE_URL must be a valid URL: ${error.message}`);
+  }
+}
+
+function exitWithConfigError(error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
+let LISTEN_HOST;
+let LISTEN_PORT;
+let UPSTREAM;
+
+try {
+  loadEnvFile();
+  LISTEN_HOST = getRequiredEnv("LISTEN_HOST");
+  LISTEN_PORT = getListenPort();
+  UPSTREAM = getUpstreamUrl();
+} catch (error) {
+  exitWithConfigError(error);
+}
+
+function getRuntimeConfig() {
+  return {
+    LISTEN_HOST,
+    LISTEN_PORT,
+    UPSTREAM_BASE_URL: UPSTREAM.href,
+  };
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -192,6 +303,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  console.log("env config:", getRuntimeConfig());
   console.log(`codex local proxy listening on http://${LISTEN_HOST}:${LISTEN_PORT}`);
   console.log(`forwarding to ${UPSTREAM.origin}`);
 });

@@ -63,26 +63,67 @@ goals = true
 image_generation = false
 ```
 
-然后用 `UPSTREAM_BASE_URL` 配置本地代理真正要转发到的中转站地址。
+然后在项目根目录的 `.env` 文件里用 `UPSTREAM_BASE_URL` 配置本地代理真正要转发到的中转站地址。
 
 ## 启动
 
+在项目根目录创建 `.env` 文件，可以从 `.env.example` 复制：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+然后按需修改 `.env`：
+
+```env
+LISTEN_HOST=127.0.0.1
+LISTEN_PORT=8787
+UPSTREAM_BASE_URL=https://example.com
+```
+
+配置说明：
+
+
+| 配置项                 | 必填  | 说明                                    |
+| ------------------- | --- | ------------------------------------- |
+| `LISTEN_HOST`       | 是   | 本地代理监听地址，通常使用 `127.0.0.1`             |
+| `LISTEN_PORT`       | 是   | 本地代理监听端口，Codex 配置里的 `base_url` 需要和它一致 |
+| `UPSTREAM_BASE_URL` | 是   | 真实上游中转站地址                             |
+| `PORT`              | 否   | 可覆盖 `LISTEN_PORT`，适合部分部署平台使用          |
+
+
+启动服务：
+
 ```powershell
 npm start
 ```
 
-可选环境变量：
-
-```powershell
-$env:LISTEN_PORT = "8787"
-$env:UPSTREAM_BASE_URL = "https://sg.duboku.top"
-npm start
-```
-
-当前默认上游地址是：
+启动成功后会打印当前读取到的配置，方便确认 `.env` 是否生效：
 
 ```text
-https://sg.duboku.top
+env config: {
+  LISTEN_HOST: '127.0.0.1',
+  LISTEN_PORT: 8787,
+  UPSTREAM_BASE_URL: 'https://example.com/'
+}
+codex local proxy listening on http://127.0.0.1:8787
+forwarding to https://example.com
+```
+
+如果 `.env` 缺失、配置项缺失或配置格式错误，启动时会输出配置引导，例如：
+
+```text
+Missing .env file: d:\code\codex-proxy\.env
+
+Env configuration guide:
+1. Create a .env file in the project root: d:\code\codex-proxy\.env
+2. Add the required variables:
+
+LISTEN_HOST=127.0.0.1
+LISTEN_PORT=8787
+UPSTREAM_BASE_URL=https://example.com
+
+3. Start the project with: npm start
 ```
 
 ## 当前机器的配置示例
@@ -91,7 +132,7 @@ https://sg.duboku.top
 
 ```toml
 [model_providers.ikuncode]
-base_url = "https://sg.duboku.top"
+base_url = "https://example.com"
 wire_api = "responses"
 ```
 
