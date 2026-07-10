@@ -1,4 +1,4 @@
 @echo off
-cd /d D:\files\hjc-code\codex-proxy
+cd /d "%~dp0"
 npm start
 pause

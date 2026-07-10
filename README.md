@@ -92,7 +92,15 @@ UPSTREAM_BASE_URL=https://example.com
 | `PORT`              | 否   | 可覆盖 `LISTEN_PORT`，适合部分部署平台使用          |
 
 
-启动服务：
+### 方式一：双击启动（Windows 推荐）
+
+项目根目录已经提供 `start-proxy.cmd`，双击即可启动本地代理。
+
+脚本会自动切换到它所在的项目目录并执行 `npm start`，不依赖固定的本机路径，所以项目放在任意目录都可以使用。启动窗口会保留日志输出。需要关闭代理时，关闭该窗口，或在窗口中按 `Ctrl+C`。
+
+### 方式二：命令行启动
+
+也可以在项目根目录手动启动服务：
 
 ```powershell
 npm start
