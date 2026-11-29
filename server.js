@@ -1,16 +1,99 @@
+const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
+const os = require("node:os");
+const path = require("node:path");
 const { pipeline } = require("node:stream");
 
-// Set CODEX_RELAY_UPSTREAM to override the default ikuncode base URL.
-// Set CODEX_RELAY_JETBRAINS_MODEL to use a different model for JetBrains requests.
+const ENV_FILE_PATH =
+  process.env.CODEX_RELAY_ENV_PATH?.trim() || path.join(__dirname, ".env");
+
+function parseEnvValue(value) {
+  const trimmed = value.trim();
+  const quote = trimmed[0];
+  if (
+    trimmed.length >= 2 &&
+    (quote === '"' || quote === "'") &&
+    trimmed.endsWith(quote)
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function loadEnvFile(filePath = ENV_FILE_PATH) {
+  if (!fs.existsSync(filePath)) {
+    return false;
+  }
+  const content = fs.readFileSync(filePath, "utf8");
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const separatorIndex = trimmed.indexOf("=");
+    if (separatorIndex === -1) {
+      continue;
+    }
+    const name = trimmed.slice(0, separatorIndex).trim();
+    if (!name || process.env[name] !== undefined) {
+      continue;
+    }
+    process.env[name] = parseEnvValue(trimmed.slice(separatorIndex + 1));
+  }
+  return true;
+}
+
+loadEnvFile();
+
+// Configure via .env (see .env.example) or environment variables.
 // Set the Codex provider's base_url to http://127.0.0.1:8787.
-const host = "127.0.0.1";
-const port = Number(process.env.CODEX_RELAY_PORT ?? 8787);
-const upstream = new URL(
-  process.env.CODEX_RELAY_UPSTREAM ?? "https://sg.duboku.top",
+const host =
+  process.env.CODEX_RELAY_HOST?.trim() ||
+  process.env.LISTEN_HOST?.trim() ||
+  "127.0.0.1";
+const port = Number(
+  process.env.CODEX_RELAY_PORT ||
+    process.env.PORT ||
+    process.env.LISTEN_PORT ||
+    8787,
 );
+const upstreamRaw =
+  process.env.CODEX_RELAY_UPSTREAM?.trim() ||
+  process.env.UPSTREAM_BASE_URL?.trim();
+if (!upstreamRaw) {
+  throw new Error(
+    `Missing CODEX_RELAY_UPSTREAM (or UPSTREAM_BASE_URL). Please copy .env.example to ${ENV_FILE_PATH} and set CODEX_RELAY_UPSTREAM.`,
+  );
+}
+const upstream = new URL(upstreamRaw);
 const jetBrainsModel = process.env.CODEX_RELAY_JETBRAINS_MODEL?.trim();
+const debugHeaders = /^(?:1|true|yes)$/i.test(
+  process.env.CODEX_RELAY_DEBUG ?? "",
+);
+const profileFilePath =
+  process.env.CODEX_RELAY_PROFILE_PATH?.trim() ||
+  path.join(__dirname, ".codex-app-profile.json");
+const envAppOriginator = process.env.CODEX_RELAY_APP_ORIGINATOR?.trim();
+const envAppUserAgent = process.env.CODEX_RELAY_APP_USER_AGENT?.trim();
+const envAppVersion = process.env.CODEX_RELAY_APP_VERSION?.trim();
+const envAppClientVersion = process.env.CODEX_RELAY_APP_CLIENT_VERSION?.trim();
+
+const DEFAULT_CODEX_APP_ORIGINATOR = "Codex Desktop";
+const DEFAULT_CODEX_APP_VERSION = "0.171.0-alpha.13.2";
+const DEFAULT_CODEX_APP_CLIENT_VERSION = "26.1120.50957";
+
+const JETBRAINS_ORIGINATOR_RE =
+  /^(?:air-plugin(?:[:._-][a-z0-9._-]+)*|jetbrains(?:[:._-][a-z0-9._-]+)*)$/i;
+const JETBRAINS_UA_RE =
+  /(?:^(?:air-plugin|jetbrains)(?:[:._/-]|\b)|\((?:air-plugin|jetbrains)[^)]*\))/i;
+const CODEX_APP_ORIGINATOR_RE =
+  /^(?:Codex Desktop|codex_chatgpt_desktop|codex_desktop)$/i;
+const CODEX_APP_UA_RE =
+  /^(?:Codex Desktop|codex_chatgpt_desktop|codex_desktop)\//i;
+const SENSITIVE_HEADER_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key)$/i;
+
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -61,6 +144,209 @@ function forwardHeaders(headers) {
   return result;
 }
 
+function getHeaderString(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return "";
+}
+
+function isJetBrainsRequest(headers) {
+  const originator = getHeaderString(headers.originator).trim();
+  const userAgent = getHeaderString(headers["user-agent"]).trim();
+  return (
+    JETBRAINS_ORIGINATOR_RE.test(originator) || JETBRAINS_UA_RE.test(userAgent)
+  );
+}
+
+function isCodexAppRequest(headers) {
+  const originator = getHeaderString(headers.originator).trim();
+  const userAgent = getHeaderString(headers["user-agent"]).trim();
+  return (
+    CODEX_APP_ORIGINATOR_RE.test(originator) ||
+    (!originator && CODEX_APP_UA_RE.test(userAgent))
+  );
+}
+
+function loadLearnedCodexAppProfile() {
+  try {
+    const raw = fs.readFileSync(profileFilePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const profile = {};
+    if (typeof parsed.originator === "string" && parsed.originator.trim()) {
+      profile.originator = parsed.originator.trim();
+    }
+    if (typeof parsed.userAgent === "string" && parsed.userAgent.trim()) {
+      profile.userAgent = parsed.userAgent.trim();
+    }
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      profile.version = parsed.version.trim();
+    }
+    if (typeof parsed.openaiBeta === "string" && parsed.openaiBeta.trim()) {
+      profile.openaiBeta = parsed.openaiBeta.trim();
+    }
+    return profile;
+  } catch {
+    return {};
+  }
+}
+
+const learnedCodexAppProfile = loadLearnedCodexAppProfile();
+
+function saveLearnedCodexAppProfile() {
+  try {
+    fs.writeFileSync(
+      profileFilePath,
+      `${JSON.stringify(learnedCodexAppProfile, null, 2)}\n`,
+      "utf8",
+    );
+  } catch (error) {
+    console.warn(
+      `Could not save Codex App profile to ${profileFilePath}: ${error.message}`,
+    );
+  }
+}
+
+function captureCodexAppProfile(headers) {
+  const originator = getHeaderString(headers.originator).trim();
+  const userAgent = getHeaderString(headers["user-agent"]).trim();
+  const version = getHeaderString(headers.version).trim();
+  const openaiBeta = getHeaderString(headers["openai-beta"]).trim();
+
+  let changed = false;
+  if (originator && learnedCodexAppProfile.originator !== originator) {
+    learnedCodexAppProfile.originator = originator;
+    changed = true;
+  }
+  if (userAgent && learnedCodexAppProfile.userAgent !== userAgent) {
+    learnedCodexAppProfile.userAgent = userAgent;
+    changed = true;
+  }
+  if (version && learnedCodexAppProfile.version !== version) {
+    learnedCodexAppProfile.version = version;
+    changed = true;
+  }
+  if (openaiBeta && learnedCodexAppProfile.openaiBeta !== openaiBeta) {
+    learnedCodexAppProfile.openaiBeta = openaiBeta;
+    changed = true;
+  }
+
+  if (changed) {
+    saveLearnedCodexAppProfile();
+    console.log(
+      `[Codex App] captured client headers: originator=${JSON.stringify(learnedCodexAppProfile.originator ?? "")} user-agent=${JSON.stringify(learnedCodexAppProfile.userAgent ?? "")}`,
+    );
+  }
+}
+
+function extractVersionFromUserAgent(userAgent) {
+  const match = /^[^\s/]+\/([^\s]+)/.exec(userAgent ?? "");
+  return match ? match[1] : "";
+}
+
+function buildDefaultCodexAppUserAgent(originator, version, clientVersion) {
+  const platform =
+    process.platform === "win32"
+      ? `Windows ${os.release()}`
+      : process.platform === "darwin"
+        ? `Mac OS ${os.release()}`
+        : `Linux ${os.release()}`;
+  const arch =
+    process.arch === "x64"
+      ? "x86_64"
+      : process.arch === "arm64"
+        ? "aarch64"
+        : process.arch;
+  return `${originator}/${version} (${platform}; ${arch}) unknown (${originator}; ${clientVersion})`;
+}
+
+function rewriteJetBrainsUserAgent(
+  originalUserAgent,
+  targetOriginator,
+  targetVersion,
+  targetClientVersion,
+) {
+  if (!originalUserAgent) {
+    return buildDefaultCodexAppUserAgent(
+      targetOriginator,
+      targetVersion,
+      targetClientVersion,
+    );
+  }
+  let rewritten = originalUserAgent.replace(
+    /^[^\s/]+\/[^\s]+/,
+    `${targetOriginator}/${targetVersion}`,
+  );
+  rewritten = rewritten.replace(
+    /\((?:air-plugin|jetbrains)[^)]*\)\s*$/i,
+    `(${targetOriginator}; ${targetClientVersion})`,
+  );
+  return rewritten;
+}
+
+function applyCodexAppHeaders(headers) {
+  const targetOriginator =
+    envAppOriginator ||
+    learnedCodexAppProfile.originator ||
+    DEFAULT_CODEX_APP_ORIGINATOR;
+  const learnedUaVersion = extractVersionFromUserAgent(
+    learnedCodexAppProfile.userAgent,
+  );
+  const targetVersion =
+    envAppVersion ||
+    learnedCodexAppProfile.version ||
+    learnedUaVersion ||
+    DEFAULT_CODEX_APP_VERSION;
+  const targetClientVersion =
+    envAppClientVersion || DEFAULT_CODEX_APP_CLIENT_VERSION;
+
+  const originalUserAgent = getHeaderString(headers["user-agent"]).trim();
+  const targetUserAgent =
+    envAppUserAgent ||
+    learnedCodexAppProfile.userAgent ||
+    rewriteJetBrainsUserAgent(
+      originalUserAgent,
+      targetOriginator,
+      targetVersion,
+      targetClientVersion,
+    );
+
+  headers.originator = targetOriginator;
+  headers["user-agent"] = targetUserAgent;
+
+  if (
+    envAppVersion ||
+    learnedCodexAppProfile.version ||
+    headers.version !== undefined
+  ) {
+    headers.version = targetVersion;
+  }
+
+  if (!headers["openai-beta"] && learnedCodexAppProfile.openaiBeta) {
+    headers["openai-beta"] = learnedCodexAppProfile.openaiBeta;
+  }
+}
+
+function sanitizeHeadersForLog(headers) {
+  const sanitized = {};
+  for (const [key, value] of Object.entries(headers)) {
+    sanitized[key] = SENSITIVE_HEADER_RE.test(key) ? "[REDACTED]" : value;
+  }
+  return sanitized;
+}
+
+function describeActiveCodexAppProfile() {
+  if (envAppOriginator || envAppUserAgent || envAppVersion) {
+    return `env override (originator=${JSON.stringify(envAppOriginator || learnedCodexAppProfile.originator || DEFAULT_CODEX_APP_ORIGINATOR)})`;
+  }
+  if (learnedCodexAppProfile.originator || learnedCodexAppProfile.userAgent) {
+    return `captured Codex App profile (originator=${JSON.stringify(learnedCodexAppProfile.originator ?? DEFAULT_CODEX_APP_ORIGINATOR)})`;
+  }
+  return `built-in Codex Desktop default (originator=${JSON.stringify(DEFAULT_CODEX_APP_ORIGINATOR)}, auto-updates on first Codex App request)`;
+}
+
 function sendError(response, status, message) {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -99,14 +385,28 @@ const server = http.createServer(async (request, response) => {
   }
 
   const [, endpoint, query = ""] = route;
-  const originator = request.headers.originator;
-  const isJetBrains =
-    typeof originator === "string" &&
-    /^(?:air-plugin|jetbrains(?:\.[a-z0-9_-]+)*)$/i.test(originator);
-  const client = isJetBrains ? "JetBrains" : "other client";
+  const isJetBrains = isJetBrainsRequest(request.headers);
+  const isCodexApp = !isJetBrains && isCodexAppRequest(request.headers);
+  const client = isJetBrains
+    ? "JetBrains -> Codex App"
+    : isCodexApp
+      ? "Codex App"
+      : "other client";
   const description = `[${client}] ${request.method} /${endpoint}`;
   const headers = forwardHeaders(request.headers);
   delete headers.host;
+
+  if (isCodexApp) {
+    captureCodexAppProfile(headers);
+  } else if (isJetBrains) {
+    applyCodexAppHeaders(headers);
+  }
+
+  if (debugHeaders) {
+    console.log(
+      `${description} headers=${JSON.stringify(sanitizeHeadersForLog(headers))}`,
+    );
+  }
 
   let body;
   const readableJson =
@@ -183,5 +483,8 @@ server.on("error", (error) => {
 server.listen(port, host, () => {
   console.log(
     `Codex relay listening on http://${host}:${port} → ${upstream.origin}${upstreamPath}`,
+  );
+  console.log(
+    `JetBrains client profile: ${describeActiveCodexAppProfile()}`,
   );
 });

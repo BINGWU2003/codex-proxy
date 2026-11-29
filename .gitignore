@@ -1,6 +1,7 @@
 proxy.log
 proxy.err.log
 .env
+.codex-app-profile.json
 node_modules/
 npm-debug.log*
 
